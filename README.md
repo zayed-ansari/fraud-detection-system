@@ -63,19 +63,19 @@ UPI Producer ──┘         │
 
 ## Features
 
-- **Real-time scoring** — every transaction scored via XGBoost UDF inside Spark micro-batches
-- **Composite risk engine** — ML score layered with velocity checks, new beneficiary detection, and odd-hour signals
-- **Account freeze** — suspicious accounts locked in Redis with 15-minute TTL
-- **Human-in-the-loop** — HMAC-signed approve/reject links sent via email
-- **Agent fallback** — auto-rejects unreviewed transactions after TTL expires
-- **Live dashboard** — transaction table with ML score, composite score, velocity, and status; auto-refreshes every 5 seconds
-- **Two producer types** — CLI-based ATM simulator and Flask-based UPI web form
+- **Real-time scoring** - every transaction scored via XGBoost UDF inside Spark micro-batches
+- **Composite risk engine** - ML score layered with velocity checks, new beneficiary detection, and odd-hour signals
+- **Account freeze** - suspicious accounts locked in Redis with 15-minute TTL
+- **Human-in-the-loop** - HMAC-signed approve/reject links sent via email
+- **Agent fallback** - auto-rejects unreviewed transactions after TTL expires
+- **Live dashboard** - transaction table with ML score, composite score, velocity, and status; auto-refreshes every 5 seconds
+- **Two producer types** - CLI-based ATM simulator and Flask-based UPI web form
 
 ---
 
 ## Model
 
-- Dataset: [PaySim1](https://www.kaggle.com/datasets/ealaxi/paysim1) — 6.3M synthetic mobile money transactions
+- Dataset: [PaySim1](https://www.kaggle.com/datasets/ealaxi/paysim1) - 6.3M synthetic mobile money transactions
 - Algorithm: XGBoost with undersampling (10:1 clean:fraud ratio)
 - Features: `amount`, `oldbalanceOrg`, `newbalanceOrig`, `oldbalanceDest`, `newbalanceDest`, `balance_to_amount_ratio`, `dest_balance_to_amount`, `is_merchant_dest`, `type_encoded`, `step`
 - Fraud precision: **0.85** | Fraud recall: **1.00**
