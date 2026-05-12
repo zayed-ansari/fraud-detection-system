@@ -1,0 +1,14 @@
+pyspark==3.5.8
+kafka-python==2.0.2
+redis==5.0.1
+flask==3.0.3
+pymongo==4.7.2
+xgboost==2.0.3
+pandas==2.2.2
+numpy==1.26.4
+scikit-learn==1.4.2
+imbalanced-learn
+joblib
+python-dotenv
+requests
+marshmallow

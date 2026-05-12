@@ -1,0 +1,80 @@
+# =========================
+# ATM TRANSACTION PRODUCER
+# =========================
+
+import json
+import random
+from datetime import datetime
+from kafka import KafkaProducer
+import redis
+
+producer = KafkaProducer(
+    bootstrap_servers='localhost:9092',
+    value_serializer=lambda v: json.dumps(v).encode('utf-8')
+)
+redis_client = redis.Redis(host='localhost', port=6379, db=0)
+
+
+# Mock ATM accounts
+ACCOUNTS = {
+    "1234": {"pin": "0000", "balance": 170000.0, "name": "C1231006815"},
+    "5678": {"pin": "1111", "balance": 50000.0,  "name": "C5678901234"},
+    "9999": {"pin": "9999", "balance": 9000.0,   "name": "C9999000001"},
+}
+
+def get_account():
+    card = input("Enter card number: ").strip()
+    if card not in ACCOUNTS:
+        print("Card not found.")
+        return None, None
+    pin = input("Enter PIN: ").strip()
+    if ACCOUNTS[card]["pin"] != pin:
+        print("Wrong PIN.")
+        return None, None
+    return card, ACCOUNTS[card]
+
+def main():
+    while True:
+        print("\n====== Dummy ATM ======")
+        card_no, account = get_account()
+        if not account:
+            continue
+
+        if redis_client.exists(f"frozen:{account['name']}"):
+            print("⛔ Your account is temporarily frozen due to a suspicious transaction.")
+            print("   Check your email to approve or reject it before proceeding.")
+            continue
+
+        print(f"\nWelcome! Balance: ₹{account['balance']:.2f}")
+        print("1. Withdraw\n2. Check Balance\n3. Exit")
+        choice = input("Choose: ").strip()
+
+        if choice == "1":
+            amount = float(input("Enter amount to withdraw: ₹"))
+            old_balance = account["balance"]
+            event = {
+                "source": "ATM",
+                "type": "CASH_OUT",
+                "step": datetime.now().hour,
+                "amount": amount,
+                "nameOrig": account["name"],
+                "oldbalanceOrg": old_balance,
+                "newbalanceOrig": old_balance - amount,
+                "oldbalanceDest": 0.0,
+                "newbalanceDest": 0.0,
+                "nameDest": f"ATM_{random.randint(1000,9999)}",
+                "is_merchant_dest": 0,
+                "timestamp": datetime.now().isoformat()
+            }
+            producer.send("transactions", event)
+            producer.flush()
+            account["balance"] -= amount
+            print(f"Withdrew ₹{amount:.2f} | New balance: ₹{account['balance']:.2f}")
+
+        elif choice == "2":
+            print(f"Balance: ₹{account['balance']:.2f}")
+        elif choice == "3":
+            print("Goodbye!")
+            break 
+if __name__ == "__main__":
+    main()
