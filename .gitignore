@@ -1,5 +1,24 @@
+# Dataset
 source/dataset.csv
+
+# Credentials
 .env
 secret.py
-features.json
-fraud_model.joblib
+
+# Virtual environments
+sparkenv/
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Model artifacts
+*.joblib
+
+# Jupyter cache
+.ipynb_checkpoints/
+
+# Temporary testing
+test.py

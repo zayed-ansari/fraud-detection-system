@@ -3,7 +3,8 @@
 # =========================
 
 import json 
-import random 
+import math
+from uuid import uuid4
 from datetime import datetime
 
 from flask import Flask, request, jsonify, render_template_string
@@ -84,45 +85,93 @@ def index():
 
 @app.route("/pay", methods=["POST"])
 def pay():
-    data = request.get_json()
-    sender   = data.get("sender")
-    receiver = data.get("receiver", "unknown@upi")
-    amount   = float(data.get("amount", 0))
+    data = request.get_json(silent=True)
 
-    if sender not in UPI_ACCOUNTS:
-        return jsonify({"status": "error", "message": "Sender not found"})
+    if not isinstance(data, dict):
+        return jsonify({
+            "status": "error",
+            "message": "Invalid request."
+        }), 400
+
+    sender = data.get("sender")
+    receiver = data.get("receiver")
+
+    try:
+        amount = float(str(data.get("amount", 0)))
+    except (ValueError, TypeError):
+        return jsonify({
+            "status": "error",
+            "message": "Invalid amount."
+        }), 400
+
+    if not isinstance(sender, str) or sender not in UPI_ACCOUNTS:
+        return jsonify({
+            "status": "error",
+            "message": "Sender not found."
+        }), 400
+
+    if not isinstance(receiver, str) or receiver not in UPI_ACCOUNTS:
+        return jsonify({
+            "status": "error",
+            "message": "Receiver not found."
+        }), 400
+
+    if sender == receiver:
+        return jsonify({
+            "status": "error",
+            "message": "Cannot transfer to the same account."
+        }), 400
+
+    if (
+        not math.isfinite(amount)
+        or amount <= 0
+        or amount != round(amount, 2)
+    ):
+        return jsonify({
+            "status": "error",
+            "message": "Invalid transaction amount."
+        }), 400
 
     account = UPI_ACCOUNTS[sender]
+    destination = UPI_ACCOUNTS[receiver]
+
+    if amount > account["balance"]:
+        return jsonify({
+            "status": "error",
+            "message": "Insufficient balance."
+        }), 400
 
     if redis_client.exists(f"frozen:{account['name']}"):
         return jsonify({
             "status": "error",
-            "message": "⛔ Account frozen due to suspicious activity. Check your email to unfreeze."
-        })
-
-    is_merchant = not receiver.endswith(("@okaxis","@ybl","@paytm","@upi","@ibl"))
-    old_balance = account["balance"]
+            "message": "Account temporarily frozen."
+        }), 403
 
     event = {
+        "transaction_id": str(uuid4()),
         "source": "UPI",
         "type": "TRANSFER",
         "step": datetime.now().hour,
         "amount": amount,
         "nameOrig": account["name"],
-        "oldbalanceOrg": old_balance,
-        "newbalanceOrig": old_balance - amount,
-        "oldbalanceDest": random.uniform(0, 50000),
-        "newbalanceDest": random.uniform(0, 50000) + amount,
-        "nameDest": f"M{random.randint(100000,999999)}" if is_merchant else f"C{random.randint(100000,999999)}",
-        "is_merchant_dest": 1 if is_merchant else 0,
+        "oldbalanceOrg": account["balance"],
+        "newbalanceOrig": round(account["balance"] - amount, 2),
+        "nameDest": destination["name"],
+        "oldbalanceDest": destination["balance"],
+        "newbalanceDest": round(destination["balance"] + amount, 2),
+        "is_merchant_dest": 0,
         "timestamp": datetime.now().isoformat()
     }
 
-    producer.send("transactions", event)
-    producer.flush()
-    account["balance"] -= amount
+    producer.send("transactions", event).get(timeout=10)
 
-    return jsonify({"status": "ok", "message": f"₹{amount:.2f} sent to {receiver} ✓"})
-    
+    account["balance"] = event["newbalanceOrig"]
+    destination["balance"] = event["newbalanceDest"]
+
+    return jsonify({
+        "status": "ok",
+        "message": f"₹{amount:.2f} sent to {receiver}",
+        "transaction_id": event["transaction_id"]
+    })
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5001, debug=True)

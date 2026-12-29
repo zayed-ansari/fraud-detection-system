@@ -8,50 +8,82 @@ import redis
 import json 
 import joblib
 import sys
+import numpy as np
+
 sys.path.append(".")
 from datetime import datetime
 from backend.email_alert import send_fraud_alert
 from pyspark.sql.functions import from_json, col, udf
-from pyspark.sql.types import FloatType, StringType, StructField, StructType, IntegerType
+from pyspark.sql.types import (
+    DoubleType,
+    StringType,
+    StructField,
+    StructType,
+    IntegerType
+)
 spark = SparkSession.builder.appName("FraudDetector") \
 .config("spark.jars.packages", "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8").getOrCreate()
 
 spark.sparkContext.setLogLevel("WARN")
 
-model = joblib.load("fraud_model.joblib")
+model = joblib.load("fraud_model_v2.joblib")
+
+with open("model_config_v2.json") as f:
+    config = json.load(f)
+
+ML_THRESHOLD = config["threshold"]
 
 model_broadcast = spark.sparkContext.broadcast(model)
 
-def score_txn(amount, oldbalanceOrg, newbalanceOrig,
-              oldbalanceDest, newbalanceDest,
-              type_str, is_merchant_dest, step):
-    type_map = {'PAYMENT':0, 'TRANSFER':1, 'CASH_OUT':2, 'DEBIT':3, 'CASH_IN':4}
-    type_encoded = type_map.get(type_str, 0)
-    bal_to_amt = oldbalanceOrg / (amount + 1)
-    dest_bal_to_amt = oldbalanceDest / (amount + 1)
 
-    features = [[
-        amount, oldbalanceOrg, newbalanceOrig,   
-        oldbalanceDest, newbalanceDest,
-        bal_to_amt, dest_bal_to_amt,
-        is_merchant_dest, type_encoded, step
-    ]]
+def score_txn(
+    amount,
+    oldbalanceOrg,
+    oldbalanceDest,
+    type_str,
+    is_merchant_dest
+):
+    type_map = {'CASH_OUT':0, 
+                'TRANSFER':1}
 
-    prob = model_broadcast.value.predict_proba(features)[0][1]
-    return float(prob)
+    
+    type_encoded = type_map[type_str]
+    drain_ratio = (
+        amount / oldbalanceOrg
+        if oldbalanceOrg > 0
+        else np.nan
+    )
+    features = np.array([[
+        amount,
+        oldbalanceOrg,
+        oldbalanceDest,
+        type_encoded,
+        is_merchant_dest,
+        int(oldbalanceOrg == 0),
+        int(oldbalanceDest == 0),
+        drain_ratio,
+        int(amount > oldbalanceOrg)
+    ]], dtype=np.float64)
 
-fraud_udf = udf(score_txn, FloatType())
+    score = model_broadcast.value.predict_proba(
+        features
+    )[0][1]
+
+    return float(score)
+
+fraud_udf = udf(score_txn, DoubleType())
 
 schema = StructType([
+    StructField("transaction_id", StringType()),
     StructField("source", StringType()),
     StructField("type", StringType()),
     StructField("step", IntegerType()),
-    StructField("amount", FloatType()),
+    StructField("amount", DoubleType()),
     StructField("nameOrig", StringType()),
-    StructField("oldbalanceOrg", FloatType()),
-    StructField("newbalanceOrig", FloatType()),  
-    StructField("oldbalanceDest", FloatType()),
-    StructField("newbalanceDest", FloatType()),
+    StructField("oldbalanceOrg", DoubleType()),
+    StructField("newbalanceOrig", DoubleType()),
+    StructField("oldbalanceDest", DoubleType()),
+    StructField("newbalanceDest", DoubleType()),
     StructField("nameDest", StringType()),
     StructField("is_merchant_dest", IntegerType()),
     StructField("timestamp", StringType()),
@@ -67,16 +99,16 @@ parsed = raw.select(
 ).select("data.*")
 
 
-scored = parsed.withColumn("fraud_score", fraud_udf(
-    col("amount"),
-    col("oldbalanceOrg"),
-    col("newbalanceOrig"),   
-    col("oldbalanceDest"),
-    col("newbalanceDest"),    
-    col("type"),
-    col("is_merchant_dest"),
-    col("step")
-))
+scored = parsed.withColumn(
+    "fraud_score",
+    fraud_udf(
+        col("amount"),
+        col("oldbalanceOrg"),
+        col("oldbalanceDest"),
+        col("type"),
+        col("is_merchant_dest")
+    )
+)
 
 redis_client = redis.Redis(host='localhost', port= 6379, db = 0)
 mongo_client = pymongo.MongoClient("mongodb://localhost:27017")
@@ -86,91 +118,120 @@ mongo_col = mongo_client["frauddb"]["transactions"]
 # RISK SIGNALS
 # =========================
 
-FRAUD_THRESHOLD = 0.60  
 def get_risk_signals(txn: dict, score: float) -> dict:
     name = txn["nameOrig"]
-    hour = datetime.now().hour
     amount = txn["amount"]
-    oldbalanceOrg = txn["oldbalanceOrg"]
+    balance = txn["oldbalanceOrg"]
 
-    # Velocity signal
+    hour = datetime.fromisoformat(txn["timestamp"]).hour
+
+    # Transaction velocity
     velocity_key = f"velocity:{name}"
-    redis_client.incr(velocity_key)
-    redis_client.expire(velocity_key, 3600)
-    velocity = int(redis_client.get(velocity_key))
-    
-    # Beneficiary history signal
-    seen = mongo_col.find_one({
-        "nameOrig": name,
-        "nameDest": txn["nameDest"],
-        "status": "approved"
-    })
-    is_new_beneficiary = 0 if seen else 1
-    
-    # Odd-hour activity signal
-    is_odd_hour = 1 if 1 <= hour <= 5 else 0
-    
-    # composite score
-    composite = score
 
-    drain_ratio = amount / (oldbalanceOrg + 1)
+    with redis_client.pipeline() as pipe:
+        pipe.incr(velocity_key)
+        pipe.expire(velocity_key, 3600, nx=True)
+        velocity, _ = pipe.execute()
 
-    if velocity > 2:
-        composite += 0.25
+    # Beneficiary history (UPI only)
+    is_new_beneficiary = False
 
-    if is_new_beneficiary:
-        composite += 0.15
+    if txn["source"] == "UPI":
+        seen = mongo_col.find_one({
+            "nameOrig": name,
+            "nameDest": txn["nameDest"],
+            "status": "approved"
+        })
 
-    if is_odd_hour:
-        composite += 0.35
+        is_new_beneficiary = seen is None
 
-    if is_odd_hour and amount > (oldbalanceOrg * 0.5):
-        composite += 0.35  # Large odd-hour withdrawal
+    # Behavioural signals
+    drain_ratio = amount / balance if balance > 0 else 0
 
-    if drain_ratio > 0.8:
-        composite += 0.50  # Near-full account drain
+    is_odd_hour = 1 <= hour <= 5
+    rapid_activity = velocity >= 4
+    near_full_drain = drain_ratio >= 0.8
 
-    if velocity > 3 and drain_ratio > 0.9:
-        composite += 0.70  # Rapid account drain pattern
+    # Independent ML decision
+    ml_flag = score >= ML_THRESHOLD
 
-    composite = min(1.0, composite)
+    # Behavioural decision
+    behavioural_flag = near_full_drain and (
+        rapid_activity
+        or is_new_beneficiary
+        or is_odd_hour
+    )
+
+    reasons = []
+
+    if ml_flag:
+        reasons.append("High ML fraud score")
+
+    if behavioural_flag:
+        reasons.append("Suspicious account-draining activity")
+
     return {
-        "composite_score": composite,
         "ml_score": score,
+        "ml_flag": ml_flag,
+        "behavioural_flag": behavioural_flag,
         "velocity": velocity,
+        "drain_ratio": drain_ratio,
         "is_new_beneficiary": is_new_beneficiary,
-        "is_odd_hour": is_odd_hour
+        "is_odd_hour": is_odd_hour,
+        "risk_reasons": reasons,
+        "requires_review": ml_flag or behavioural_flag
     }
+
 def process_batch(batch_df, batch_id):
-    rows = batch_df.collect()
-    for row in rows:
+    for row in batch_df.collect():
+
         txn = row.asDict()
         ml_score = txn["fraud_score"]
-        
-        signals = get_risk_signals(txn, ml_score)
-        composite = signals["composite_score"]
-        
-        print(f"[{txn['source']}] ₹{txn['amount']} | ML: {ml_score:.4f} | composite: {composite:.4f} | velocity: {signals['velocity']} | new_beneficiary: {signals['is_new_beneficiary']} | odd_hour: {signals['is_odd_hour']}")
 
-        if composite >= FRAUD_THRESHOLD:
-            redis_client.setex(f"pending:{txn['nameOrig']}", 900, json.dumps({**txn, "fraud_score": composite}))
-            redis_client.setex(f"frozen:{txn['nameOrig']}", 900, "1")
+        signals = get_risk_signals(txn, ml_score)
+        txn.update(signals)
+
+        print(
+            f"[{txn['source']}] "
+            f"₹{txn['amount']} | "
+            f"ML: {ml_score:.4f} | "
+            f"Velocity: {signals['velocity']} | "
+            f"Drain: {signals['drain_ratio']:.2%} | "
+            f"Review: {signals['requires_review']}"
+        )
+
+        if signals["requires_review"]:
+
             txn["status"] = "pending_review"
-            print(f"FRAUD FLAGGED - {txn['nameOrig']} frozen")
+
+            redis_client.setex(
+                f"pending:{txn['nameOrig']}",
+                900,
+                json.dumps(txn)
+            )
+
+            redis_client.setex(
+                f"frozen:{txn['nameOrig']}",
+                900,
+                "1"
+            )
+
+            print("FLAGGED FOR REVIEW:")
+            print(signals["risk_reasons"])
+
             try:
-                send_fraud_alert({**txn, "fraud_score": composite})
+                send_fraud_alert(txn)
             except Exception as e:
-                print(f"Email failed {e}")
+                print(f"Email failed: {e}")
+
         else:
             txn["status"] = "approved"
 
-        txn["fraud_score"] = composite
-        txn.update(signals)
         mongo_col.insert_one(txn)
 
 query = scored.writeStream\
         .foreachBatch(process_batch) \
-        .option("checkpointLocation", "/tmp/fraud_checkpoint") \
+        .option("checkpointLocation", "/tmp/fraud_checkpoint_v2") \
         .start()
 
 query.awaitTermination()

@@ -3,7 +3,8 @@
 # =========================
 
 import json
-import random
+import math
+from uuid import uuid4  
 from datetime import datetime
 from kafka import KafkaProducer
 import redis
@@ -41,7 +42,7 @@ def main():
             continue
 
         if redis_client.exists(f"frozen:{account['name']}"):
-            print("⛔ Your account is temporarily frozen due to a suspicious transaction.")
+            print(" Your account is temporarily frozen due to a suspicious transaction.")
             print("   Check your email to approve or reject it before proceeding.")
             continue
 
@@ -50,27 +51,49 @@ def main():
         choice = input("Choose: ").strip()
 
         if choice == "1":
-            amount = float(input("Enter amount to withdraw: ₹"))
+            try:
+                amount = float(input("Enter amount to withdraw: ₹"))
+            except ValueError:
+                print("Invalid amount.")
+                continue
+
+            if not math.isfinite(amount) or amount <= 0:
+                print("Amount must be positive and finite.")
+                continue
+
+            if amount != round(amount, 2):
+                print("Maximum two decimal places allowed.")
+                continue
+
+            if amount > account["balance"]:
+                print("Insufficient balance.")
+                continue
+
             old_balance = account["balance"]
+
             event = {
+                "transaction_id": str(uuid4()),
                 "source": "ATM",
                 "type": "CASH_OUT",
                 "step": datetime.now().hour,
                 "amount": amount,
                 "nameOrig": account["name"],
                 "oldbalanceOrg": old_balance,
-                "newbalanceOrig": old_balance - amount,
+                "newbalanceOrig": round(old_balance - amount, 2),
                 "oldbalanceDest": 0.0,
                 "newbalanceDest": 0.0,
-                "nameDest": f"ATM_{random.randint(1000,9999)}",
+                "nameDest": "ATM_001",
                 "is_merchant_dest": 0,
                 "timestamp": datetime.now().isoformat()
             }
-            producer.send("transactions", event)
-            producer.flush()
-            account["balance"] -= amount
-            print(f"Withdrew ₹{amount:.2f} | New balance: ₹{account['balance']:.2f}")
 
+            producer.send("transactions", event).get(timeout=10)
+
+            account["balance"] = event["newbalanceOrig"]
+
+            print(f"Transaction ID: {event['transaction_id']}")
+            print(f"Withdrew ₹{amount:.2f}")
+            print(f"New balance: ₹{account['balance']:.2f}")
         elif choice == "2":
             print(f"Balance: ₹{account['balance']:.2f}")
         elif choice == "3":

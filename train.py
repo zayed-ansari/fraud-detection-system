@@ -1,204 +1,169 @@
 import pandas as pd
+import numpy as np
+import joblib
+import json
+
 from xgboost import XGBClassifier
 
-from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     classification_report,
     confusion_matrix,
-    roc_auc_score
+    roc_auc_score,
+    average_precision_score,
+    precision_recall_curve
 )
-
-# =========================
-# LOAD DATA
-# =========================
 
 df = pd.read_csv("source/dataset.csv")
 
-print("Shape:", df.shape)
-print("\nData Types:\n", df.dtypes)
+df = df[df["type"].isin([
+    "CASH_OUT", "TRANSFER"
+])].copy()
 
-print("\nFirst 5 Rows:")
-print(df.head())
+df.sort_values("step", inplace=True)
+df.reset_index(drop=True, inplace=True)
 
-print("\nFraud Distribution:")
-print(df['isFraud'].value_counts())
 
-print("\nTransaction Types:")
-print(df['type'].value_counts())
 
-print("\nMissing Values:")
-print(df.isnull().sum())
-
-print("\nDuplicate Rows:", df.duplicated().sum())
-
-# =========================
-# FEATURE ENGINEERING
-# =========================
-
-# Merchant destination flag
-df['is_merchant_dest'] = (
-    df['nameDest']
-    .str
-    .startswith('M')
-    .astype(int)
+df["is_merchant_dest"] = (
+    df["nameDest"].str.startswith("M").astype(int)
 )
 
-# Safer ratio features
-df['balance_to_amount_ratio'] = (
-    df['oldbalanceOrg'] / (df['amount'] + 1)
-)
-
-df['dest_balance_to_amount'] = (
-    df['oldbalanceDest'] / (df['amount'] + 1)
-)
-
-# Encode transaction type
-df['type_encoded'] = df['type'].map({
-    'PAYMENT': 0,
-    'TRANSFER': 1,
-    'CASH_OUT': 2,
-    'DEBIT': 3,
-    'CASH_IN': 4
+df["type_encoded"] = df["type"].map({
+    "CASH_OUT": 0,
+    "TRANSFER": 1
 })
 
-# =========================
-# FEATURES
-# =========================
+df["zero_origin_balance"] = (
+    df["oldbalanceOrg"] == 0
+).astype(int)
+
+df["zero_destination_balance"] = (
+    df["oldbalanceDest"] == 0
+).astype(int)
+
+
+# Fixing the drain ratio
+df["drain_ratio"] = np.divide(
+    df["amount"],
+    df["oldbalanceOrg"],
+    out=np.full(len(df), np.nan),
+    where=df["oldbalanceOrg"] > 0
+)
+
+df["insufficient_balance"] = (
+    df["amount"] > df["oldbalanceOrg"]
+).astype(int)
+
 
 features = [
-    'amount',
-    'oldbalanceOrg',
-    'newbalanceOrig',
-    'oldbalanceDest',
-    'newbalanceDest',
-    'balance_to_amount_ratio',
-    'dest_balance_to_amount',
-    'is_merchant_dest',
-    'type_encoded',
-    'step'
+    "amount",
+    "oldbalanceOrg",
+    "oldbalanceDest",
+    "type_encoded",
+    "is_merchant_dest",
+    "zero_origin_balance",
+    "zero_destination_balance",
+    "drain_ratio",
+    "insufficient_balance"
 ]
 
+# Model training
 X = df[features]
 y = df['isFraud']
 
-# =========================
-# TRAIN TEST SPLIT
-# =========================
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.2,
-    random_state=42,
-    stratify=y
+train_end = df['step'].quantile(0.70)
+val_end = df['step'].quantile(0.85)
+
+train_mask = df['step'] <= train_end
+val_mask = (
+    (df['step'] > train_end) &
+    (df['step'] <= val_end)
 )
+test_mask = df['step'] > val_end
 
-# =========================
-# BALANCE ONLY TRAINING SET
-# =========================
+X_train, y_train = X[train_mask], y[train_mask]
+X_val, y_val = X[val_mask], y[val_mask]
+X_test, y_test = X[test_mask], y[test_mask]
 
-train_data = pd.concat([X_train, y_train], axis=1)
 
-fraud_train = train_data[
-    train_data['isFraud'] == 1
-]
+negative_count = (y_train == 0).sum()
+positive_count = (y_train == 1).sum()
 
-clean_train = train_data[
-    train_data['isFraud'] == 0
-]
+scale_pos_weight = negative_count / positive_count
 
-# Keep 10x clean samples
-clean_sample = clean_train.sample(
-    n=len(fraud_train) * 10,
-    random_state=42
-)
 
-balanced_train = pd.concat([
-    fraud_train,
-    clean_sample
-])
-
-balanced_train = balanced_train.sample(
-    frac=1,
-    random_state=42
-)
-
-X_train_bal = balanced_train[features]
-y_train_bal = balanced_train['isFraud']
-
-print("\nBalanced Training Distribution:")
-print(y_train_bal.value_counts())
-
-print("\nOriginal Test Distribution:")
-print(y_test.value_counts())
-
-# =========================
-# MODEL
-# =========================
 
 model = XGBClassifier(
-    n_estimators=200,
-    max_depth=6,
-    learning_rate=0.1,
-    subsample=0.8,
+    objective = 'binary:logistic',
+    n_estimators = 500,
+    max_depth = 6,
+    learning_rate = 0.05,
+        subsample=0.8,
     colsample_bytree=0.8,
-    scale_pos_weight=10,
+    scale_pos_weight=scale_pos_weight,
+    reg_lambda=1.0,
+    tree_method="hist",
+    eval_metric="aucpr",
+    early_stopping_rounds=30,
     random_state=42,
-    eval_metric='logloss'
+    n_jobs=-1
 )
 
-# =========================
-# TRAIN
-# =========================
+model.fit(
+    X_train,
+    y_train,
+    eval_set = [(X_val, y_val)],
+    verbose = 25
+)
 
-model.fit(X_train_bal.values, y_train_bal)
+# Eval
+y_val_prob = model.predict_proba(X_val)[:, 1]
+y_val_pred = (y_val_prob >= 0.5).astype(int)
 
-# =========================
-# PREDICTIONS
-# =========================
+precision, recall, thresholds = precision_recall_curve(
+    y_val,
+    y_val_prob
+)
 
-y_pred = model.predict(X_test)
+f1_scores = np.divide(
+    2 * precision[:-1] * recall[:-1],
+    precision[:-1] + recall[:-1],
+    out=np.zeros_like(thresholds),
+    where=(precision[:-1] + recall[:-1]) != 0
+)
 
-y_prob = model.predict_proba(X_test)[:, 1]
+best_idx = np.argmax(f1_scores)
+best_threshold = float(thresholds[best_idx])
 
-# =========================
-# EVALUATION
-# =========================
-
-print("\nClassification Report:\n")
-print(classification_report(y_test, y_pred))
-
-print("\nConfusion Matrix:\n")
-print(confusion_matrix(y_test, y_pred))
-
-print("\nROC AUC Score:")
-print(roc_auc_score(y_test, y_prob))
-
-# =========================
-# Feature importance ranking
-# =========================
+print("Best threshold:", best_threshold)
+print("Best validation F1:", f1_scores[best_idx])
 
 importance_df = pd.DataFrame({
-    'Feature': features,
-    'Importance': model.feature_importances_
-})
+    'feature': features,
+    'importance': model.feature_importances_
+}).sort_values('importance', ascending=False)
 
-importance_df = importance_df.sort_values(
-    by='Importance',
-    ascending=False
-)
-
-print("\nFeature Importance:\n")
 print(importance_df)
 
 
 
-# Persist model artifacts
+y_test_prob = model.predict_proba(X_test)[:, 1]
 
-import joblib
-joblib.dump(model, "fraud_model.joblib")
+y_test_pred = (
+    y_test_prob >= best_threshold
+).astype(int)
 
- 
-import json
-with open("features.json", "w") as f:
-    json.dump(features, f)
+print("\nTest Classification Report:")
+print(classification_report(y_test, y_test_pred))
+
+print("\nConfusion Matrix:")
+print(confusion_matrix(y_test, y_test_pred))
+
+print("\nROC-AUC:", roc_auc_score(
+    y_test, y_test_prob
+))
+
+print("Average Precision:", average_precision_score(
+    y_test, y_test_prob
+))

@@ -1,0 +1,8 @@
+{
+    "version": 2,
+    "threshold": 0.6037611961364746,
+    "type_mapping": {
+        "CASH_OUT": 0,
+        "TRANSFER": 1
+    }
+}
