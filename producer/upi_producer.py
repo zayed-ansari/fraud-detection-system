@@ -4,17 +4,22 @@
 
 import json 
 import math
-from uuid import uuid4
-from datetime import datetime
+import sys
 
+
+from datetime import datetime
+from uuid import uuid4
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.ledger import get_balance, start_transaction
 from flask import Flask, request, jsonify, render_template_string
 from kafka import KafkaProducer
-import redis
-redis_client = redis.Redis(host='localhost', port=6379, db=0)
+
 app = Flask(__name__)
 
 producer = KafkaProducer(
-    bootstrap_servers = "localhost: 9092",
+    bootstrap_servers="localhost: 9092",
     value_serializer = lambda v: json.dumps(v).encode('utf-8')
 )
 
@@ -39,6 +44,10 @@ FORM = """
     .msg { margin-top: 12px; padding: 10px; border-radius: 6px; }
     .success { background: #e6f4ea; color: #2d6a4f; }
     .error   { background: #fce8e6; color: #c0392b; }
+    .pending {
+            background: #fff3cd;
+            color: #856404;
+        }
   </style>
 </head>
 <body>
@@ -70,7 +79,10 @@ FORM = """
       });
       const json = await res.json();
       const el = document.getElementById('msg');
-      el.className = 'msg ' + (json.status === 'ok' ? 'success' : 'error');
+      el.className = 'msg ' + (
+            json.status === 'pending' ? 'pending' :
+            json.status === 'ok' ? 'success' : 'error'
+        );
       el.innerText = json.message;
     };
   </script>
@@ -135,17 +147,23 @@ def pay():
     account = UPI_ACCOUNTS[sender]
     destination = UPI_ACCOUNTS[receiver]
 
-    if amount > account["balance"]:
+    origin_balance = get_balance(
+        account["name"],
+        account["balance"]
+    )
+
+    destination_balance = get_balance(
+        destination["name"],
+        destination["balance"]
+    )
+
+    if amount > origin_balance:
         return jsonify({
             "status": "error",
             "message": "Insufficient balance."
         }), 400
 
-    if redis_client.exists(f"frozen:{account['name']}"):
-        return jsonify({
-            "status": "error",
-            "message": "Account temporarily frozen."
-        }), 403
+
 
     event = {
         "transaction_id": str(uuid4()),
@@ -154,24 +172,39 @@ def pay():
         "step": datetime.now().hour,
         "amount": amount,
         "nameOrig": account["name"],
-        "oldbalanceOrg": account["balance"],
-        "newbalanceOrig": round(account["balance"] - amount, 2),
+        "oldbalanceOrg": origin_balance,
+        "newbalanceOrig": round(origin_balance - amount, 2),
         "nameDest": destination["name"],
-        "oldbalanceDest": destination["balance"],
-        "newbalanceDest": round(destination["balance"] + amount, 2),
+        "oldbalanceDest": destination_balance,
+        "newbalanceDest": round(destination_balance + amount, 2),
         "is_merchant_dest": 0,
         "timestamp": datetime.now().isoformat()
     }
 
-    producer.send("transactions", event).get(timeout=10)
+    try:
+        start_transaction(event, account["balance"])
+    except ValueError as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 409
 
-    account["balance"] = event["newbalanceOrig"]
-    destination["balance"] = event["newbalanceDest"]
+    try:
+        producer.send("transactions", event).get(timeout=10)
+    except Exception as e:
+        print(f"Kafka delivery failed: {e}")
+
+        return jsonify({
+            "status": "error",
+            "message": "Delivery uncertain. Transaction remains pending.",
+            "transaction_id": event["transaction_id"]
+        }), 503
 
     return jsonify({
-        "status": "ok",
-        "message": f"₹{amount:.2f} sent to {receiver}",
+        "status": "pending",
+        "message": f"₹{amount:.2f} transfer submitted. Awaiting fraud decision.",
         "transaction_id": event["transaction_id"]
-    })
+    }), 202
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5001, debug=True)

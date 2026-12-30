@@ -2,14 +2,16 @@
 # FLASK ROUTES
 # =========================
 
-import json 
+import time 
 import hmac 
 import hashlib
-import redis 
-import pymongo
-from flask import Flask, request, jsonify, render_template_string
 import os 
+import pymongo
+
+from pymongo import ReturnDocument
+from flask import Flask, request, jsonify, render_template_string
 from dotenv import load_dotenv
+
 load_dotenv()
 
 app = Flask(__name__)
@@ -17,76 +19,97 @@ app = Flask(__name__)
 SECRET_KEY = os.getenv("SECRET_KEY")
 YOUR_EMAIL = os.getenv("YOUR_EMAIL")
 
-redis_client = redis.Redis(host="localhost", port=6379, db=0)
 mongo_client = pymongo.MongoClient("mongodb://localhost:27017/")
 mongo_col = mongo_client["frauddb"]["transactions"]
 
 
 def verify_token(txn_id: str, action: str, token: str) -> bool:
-    excepted = hmac.new(SECRET_KEY.encode(),
-                        f"{txn_id}:{action}".encode(),
-                        hashlib.sha256).hexdigest()
-    return hmac.compare_digest(excepted, token) 
+    if not SECRET_KEY:
+        return False
+
+    expected = hmac.new(
+        SECRET_KEY.encode(),
+        f"{txn_id}:{action}".encode(),
+        hashlib.sha256
+    ).hexdigest()
+
+    return hmac.compare_digest(expected, token)
 
 
-@app.route("/api/txn/decide")
+
+@app.route("/api/txn/decide", methods=["GET", "POST"])
 def decide():
-    txn_id = request.args.get("txn_id")
-    action = request.args.get("action")
-    token = request.args.get("token")
-    print(f"DEBUG → txn_id: '{txn_id}' action: '{action}'") 
-    print(f"DEBUG → key exists: {redis_client.exists(f'pending:{txn_id}')}") 
+    data = request.args if request.method == "GET" else request.form
+
+    txn_id = data.get("txn_id")
+    action = data.get("action")
+    token = data.get("token")
+
     if not all([txn_id, action, token]):
         return jsonify({"error": "missing parameters"}), 400
-    
+
     if action not in ("approve", "reject"):
-        return jsonify({"error":"invalid action"}), 400
-    
+        return jsonify({"error": "invalid action"}), 400
+
     if not verify_token(txn_id, action, token):
         return jsonify({"error": "invalid token"}), 403
-    
 
-    pending_key = f"pending:{txn_id}"
-    frozen_key = f"frozen:{txn_id}"
+    pending_filter = {
+        "transaction_id": txn_id,
+        "ledger_version": 1,
+        "status": "pending_review",
+        "deadline": {"$gt": time.time()}
+    }
 
-    if not redis_client.exists(pending_key):
-        return render_template_string(ALREADY_HANDLED, txn_id= txn_id)
-    
-    txn_data = json.loads(redis_client.get(pending_key))
-    if action == "approve":
+    txn = mongo_col.find_one(pending_filter)
 
-        mongo_col.update_one(
-            {"nameOrig": txn_id, "status":"pending_review"},
-            {"$set":{"status":"approved", "decison_by":"user"}},
-            upsert=False
-        )
+    if txn is None:
+        return render_template_string(
+            ALREADY_HANDLED,
+            txn_id=txn_id
+        ), 409
 
-        redis_client.delete(pending_key)
-        redis_client.delete(frozen_key)
-        print(f"Approved by user {txn_id}")
-        return render_template_string(DECISION_PAGE,
-                                      action="approved",
-                                      color = "#27ae60",
-                                      txn_id= txn_id,
-                                      amount = txn_data.get("amount", 0))
-
-    elif action =="reject":
-        mongo_col.update_one(
-            {"nameOrig": txn_id, "status": "pending_review"},
-            {"$set": {"status": "rejected", "decision_by": "user"}},
-            upsert=False
-        )
-        redis_client.delete(pending_key)
-        redis_client.delete(frozen_key)
-        print(f"  ❌ Rejected by user — {txn_id}")
-        return render_template_string(DECISION_PAGE,
-            action="rejected",
-            color="#c0392b",
+    if request.method == "GET":
+        return render_template_string(
+            CONFIRM_PAGE,
             txn_id=txn_id,
-            amount=txn_data.get("amount", 0)
-        
+            action=action,
+            token=token,
+            amount=txn["amount"]
         )
 
+    status = "approved" if action == "approve" else "rejected"
+
+    pending_filter["deadline"] = {"$gt": time.time()}
+
+    txn = mongo_col.find_one_and_update(
+        pending_filter,
+        {
+            "$set": {
+                "status": status,
+                "decision_by": "user",
+                "decided_at": time.time()
+            }
+        },
+        return_document=ReturnDocument.AFTER
+    )
+
+    if txn is None:
+        return render_template_string(
+            ALREADY_HANDLED,
+            txn_id=txn_id
+        ), 409
+
+    print(f"Transaction {txn_id}: {status} by user")
+
+    return render_template_string(
+        DECISION_PAGE,
+        action=status,
+        color="#27ae60" if status == "approved" else "#c0392b",
+        emoji  = "success" if status == "approved" else "failed",
+        txn_id=txn_id,
+        amount=txn["amount"]
+    )
 # =========================
 # DASHBOARD
 # =========================
@@ -98,22 +121,32 @@ def dashboard():
 
 @app.route("/api/transactions")
 def get_transactions():
-    txns = list(mongo_col.find({}, {"_id": 0}).sort("_id", -1).limit(50))
-    total = mongo_col.count_documents({})
-    flagged = mongo_col.count_documents({"status": "pending_review"})
-    approved = mongo_col.count_documents({"status": "approved"})
-    rejected = mongo_col.count_documents({"status": "rejected"})
+    base_filter = {"ledger_version": 1}
+
+    txns = list(
+        mongo_col.find(base_filter, {"_id": 0})
+        .sort("_id", -1)
+        .limit(50)
+    )
 
     return jsonify({
-        "transactions":txns,
-        "stats":{
-            "total": total,
-            "flagged":flagged,
-            "approved":approved,
-            "rejected":rejected
+        "transactions": txns,
+        "stats": {
+            "total": mongo_col.count_documents(base_filter),
+            "flagged": mongo_col.count_documents({
+                **base_filter,
+                "status": "pending_review"
+            }),
+            "approved": mongo_col.count_documents({
+                **base_filter,
+                "status": "approved"
+            }),
+            "rejected": mongo_col.count_documents({
+                **base_filter,
+                "status": "rejected"
+            })
         }
     })
-
 
 
 # =========================
@@ -138,7 +171,7 @@ DECISION_PAGE = """
   <div class="card">
     <div style="font-size: 48px">{{ emoji }}</div>
     <h1>Transaction {{ action }}</h1>
-    <p>Account: <b>{{ txn_id }}</b></p>
+    <p>Transaction ID: <b>{{ txn_id }}</b></p>
     <p>Amount: <b>₹{{ "%.2f"|format(amount) }}</b></p>
     <p style="color:#888;font-size:13px">You can close this tab.</p>
   </div>
@@ -153,6 +186,23 @@ ALREADY_HANDLED = """
   <h2>Already handled or expired</h2>
   <p>This transaction was already decided or the 15 minute window passed.</p>
   <p style="color:#888">Account: {{ txn_id }}</p>
+</body>
+</html>
+"""
+CONFIRM_PAGE = """
+<!DOCTYPE html>
+<html>
+<body style="font-family:sans-serif;text-align:center;padding:60px">
+    <h2>Confirm transaction {{ action }}</h2>
+    <p>Amount: ₹{{ "%.2f"|format(amount) }}</p>
+    <form method="POST" action="/api/txn/decide">
+        <input type="hidden" name="txn_id" value="{{ txn_id }}">
+        <input type="hidden" name="action" value="{{ action }}">
+        <input type="hidden" name="token" value="{{ token }}">
+        <button type="submit">
+            Confirm {{ action }}
+        </button>
+    </form>
 </body>
 </html>
 """
@@ -203,7 +253,7 @@ tr:last-child td { border-bottom: none; }
         <th>Source</th>
         <th>Amount</th>
         <th>ML Score</th>
-        <th>Composite</th>
+        <th>Behavioural Flag</th>
         <th>Velocity</th>
         <th>New Beneficiary</th>
         <th>Odd Hour</th>
@@ -224,6 +274,8 @@ tr:last-child td { border-bottom: none; }
       if (status === 'approved')       return '<span class="badge badge-approved">approved</span>';
       if (status === 'rejected')       return '<span class="badge badge-rejected">rejected</span>';
       if (status === 'pending_review') return '<span class="badge badge-pending">pending</span>';
+      if (status === 'pending')
+          return '<span class="badge badge-pending">awaiting screening</span>';
       return status;
     }
     function load() {
@@ -237,15 +289,15 @@ tr:last-child td { border-bottom: none; }
 
           const tbody = document.getElementById('txn-body');
           tbody.innerHTML = data.transactions.map(t => {
-            const ml  = (t.ml_score   ?? t.fraud_score ?? 0).toFixed(4);
-            const comp = (t.composite_score ?? t.fraud_score ?? 0).toFixed(4);
+            const score = t.ml_score ?? t.fraud_score;
+            const ml = score == null ? '—' : Number(score).toFixed(4);
             const time = t.timestamp ? t.timestamp.slice(0, 19).replace('T', ' ') : '—';
             return `<tr>
               <td>${t.nameOrig}</td>
               <td>${t.source}</td>
               <td>₹${Number(t.amount).toLocaleString('en-IN')}</td>
               <td class="${scoreClass(ml)}">${ml}</td>
-              <td class="${scoreClass(comp)}">${comp}</td>
+              <td>${t.behavioural_flag == null ? '—' : t.behavioural_flag ? 'Yes' : 'No'}</td>
               <td>${t.velocity ?? '—'}</td>
               <td>${t.is_new_beneficiary ?? '—'}</td>
               <td>${t.is_odd_hour ?? '—'}</td>

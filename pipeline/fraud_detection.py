@@ -2,15 +2,17 @@
 # STREAM PROCESSING
 # =========================
 
-from pyspark.sql import SparkSession
+import math
+import json 
+import time 
+import joblib
+import numpy as np
 import pymongo 
 import redis
-import json 
-import joblib
 import sys
-import numpy as np
 
 sys.path.append(".")
+from pyspark.sql import SparkSession
 from datetime import datetime
 from backend.email_alert import send_fraud_alert
 from pyspark.sql.functions import from_json, col, udf
@@ -26,12 +28,14 @@ spark = SparkSession.builder.appName("FraudDetector") \
 
 spark.sparkContext.setLogLevel("WARN")
 
-model = joblib.load("fraud_model_v2.joblib")
+model = joblib.load("fraud_model.joblib")
 
-with open("model_config_v2.json") as f:
+with open("model_config.json") as f:
     config = json.load(f)
 
 ML_THRESHOLD = config["threshold"]
+LEDGER_VERSION = 1
+REVIEW_TIMEOUT = 900
 
 model_broadcast = spark.sparkContext.broadcast(model)
 
@@ -138,6 +142,7 @@ def get_risk_signals(txn: dict, score: float) -> dict:
 
     if txn["source"] == "UPI":
         seen = mongo_col.find_one({
+            "ledger_version": LEDGER_VERSION,
             "nameOrig": name,
             "nameDest": txn["nameDest"],
             "status": "approved"
@@ -186,7 +191,36 @@ def process_batch(batch_df, batch_id):
     for row in batch_df.collect():
 
         txn = row.asDict()
+        txn_id = txn["transaction_id"]
+
+        # Find the existing ledger transaction
+        pending_filter = {
+            "transaction_id": txn_id,
+            "ledger_version": LEDGER_VERSION,
+            "status": "pending",
+            "deadline": {"$gt": time.time()}
+        }
+
+        existing = mongo_col.find_one(pending_filter)
+
+        if existing is None:
+            print(f"Skipping missing, expired or processed transaction: {txn_id}")
+            continue
+
+        # Verify the Kafka event matches the ledger record
+        if any(
+            txn[field.name] != existing.get(field.name)
+            for field in schema.fields
+        ):
+            print(f"Transaction data mismatch: {txn_id}")
+            continue
+
+        # Calculate risk signals
         ml_score = txn["fraud_score"]
+
+        if not math.isfinite(ml_score):
+            print(f"Invalid ML score: {txn_id}")
+            continue
 
         signals = get_risk_signals(txn, ml_score)
         txn.update(signals)
@@ -200,23 +234,34 @@ def process_batch(batch_df, batch_id):
             f"Review: {signals['requires_review']}"
         )
 
+        updates = {
+            **signals,
+            "fraud_score": ml_score,
+            "screened_at": time.time()
+        }
+
         if signals["requires_review"]:
+            updates["status"] = "pending_review"
+            updates["deadline"] = time.time() + REVIEW_TIMEOUT
+        else:
+            updates["status"] = "approved"
 
-            txn["status"] = "pending_review"
+        # Recheck deadline and status before updating
+        pending_filter["deadline"] = {"$gt": time.time()}
 
-            redis_client.setex(
-                f"pending:{txn['nameOrig']}",
-                900,
-                json.dumps(txn)
-            )
+        result = mongo_col.update_one(
+            pending_filter,
+            {"$set": updates}
+        )
 
-            redis_client.setex(
-                f"frozen:{txn['nameOrig']}",
-                900,
-                "1"
-            )
+        if result.modified_count != 1:
+            print(f"Transaction already resolved or expired: {txn_id}")
+            continue
 
-            print("FLAGGED FOR REVIEW:")
+        txn.update(updates)
+
+        if signals["requires_review"]:
+            print(f"FLAGGED FOR REVIEW: {txn_id}")
             print(signals["risk_reasons"])
 
             try:
@@ -225,13 +270,13 @@ def process_batch(batch_df, batch_id):
                 print(f"Email failed: {e}")
 
         else:
-            txn["status"] = "approved"
+            print(f"TRANSACTION APPROVED: {txn_id}")
 
-        mongo_col.insert_one(txn)
-
-query = scored.writeStream\
-        .foreachBatch(process_batch) \
-        .option("checkpointLocation", "/tmp/fraud_checkpoint_v2") \
-        .start()
+query = (
+    scored.writeStream
+    .foreachBatch(process_batch)
+    .option("checkpointLocation", "/tmp/fraud_ledger_checkpoint")
+    .start()
+)
 
 query.awaitTermination()

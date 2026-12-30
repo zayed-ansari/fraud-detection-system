@@ -4,17 +4,22 @@
 
 import json
 import math
+import sys
+import redis
+
+from pathlib import Path
 from uuid import uuid4  
 from datetime import datetime
 from kafka import KafkaProducer
-import redis
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from backend.ledger import get_balance, start_transaction
 
 producer = KafkaProducer(
     bootstrap_servers='localhost:9092',
     value_serializer=lambda v: json.dumps(v).encode('utf-8')
 )
-redis_client = redis.Redis(host='localhost', port=6379, db=0)
-
 
 # Mock ATM accounts
 ACCOUNTS = {
@@ -41,12 +46,11 @@ def main():
         if not account:
             continue
 
-        if redis_client.exists(f"frozen:{account['name']}"):
-            print(" Your account is temporarily frozen due to a suspicious transaction.")
-            print("   Check your email to approve or reject it before proceeding.")
-            continue
-
-        print(f"\nWelcome! Balance: ₹{account['balance']:.2f}")
+        old_balance = get_balance(
+        account["name"],
+        account["balance"]
+                 )
+        print(f"\nWelcome! Balance: ₹{old_balance:.2f}")
         print("1. Withdraw\n2. Check Balance\n3. Exit")
         choice = input("Choose: ").strip()
 
@@ -65,11 +69,9 @@ def main():
                 print("Maximum two decimal places allowed.")
                 continue
 
-            if amount > account["balance"]:
+            if amount > old_balance:
                 print("Insufficient balance.")
                 continue
-
-            old_balance = account["balance"]
 
             event = {
                 "transaction_id": str(uuid4()),
@@ -87,15 +89,29 @@ def main():
                 "timestamp": datetime.now().isoformat()
             }
 
-            producer.send("transactions", event).get(timeout=10)
+            try:
+                start_transaction(event, account["balance"])
+            except ValueError as e:
+                print(e)
+                continue
 
-            account["balance"] = event["newbalanceOrig"]
+            try:
+                producer.send("transactions", event).get(timeout=10)
+            except Exception as e:
+                print(f"Kafka delivery failed: {e}")
+                print(f"Transaction {event['transaction_id']} remains pending.")
+                continue
 
             print(f"Transaction ID: {event['transaction_id']}")
-            print(f"Withdrew ₹{amount:.2f}")
-            print(f"New balance: ₹{account['balance']:.2f}")
+            print(f"Withdrawal requested: ₹{amount:.2f}")
+            print("Awaiting fraud decision.")
         elif choice == "2":
-            print(f"Balance: ₹{account['balance']:.2f}")
+            balance = get_balance(
+                account['name'],
+                account['balance']
+            )
+            print(f"Balance: ₹{balance:.2f}")
+            
         elif choice == "3":
             print("Goodbye!")
             break 
