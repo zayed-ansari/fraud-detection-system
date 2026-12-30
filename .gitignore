@@ -22,3 +22,10 @@ __pycache__/
 
 # Temporary testing
 test.py
+*.zip.env.deploy
+.env.deploy
+
+/userbank-deployment-review.zip
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/

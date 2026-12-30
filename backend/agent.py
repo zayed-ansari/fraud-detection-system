@@ -1,10 +1,10 @@
 import time
 import pymongo
+import os 
 
 mongo_client = pymongo.MongoClient(
-    "mongodb://localhost:27017/"
+    os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 )
-
 mongo_col = mongo_client["frauddb"]["transactions"]
 
 CHECK_INTERVAL = 10

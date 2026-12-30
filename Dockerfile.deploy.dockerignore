@@ -1,0 +1,34 @@
+# Exclude everything not needed for this image.
+**
+!requirements.txt
+!fraud_model.joblib
+!model_config.json
+!backend/
+!backend/*.py
+!pipeline/
+!pipeline/*.py
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/tsconfig*.json
+!frontend/vite.config.*
+!frontend/src/
+!frontend/src/**
+!frontend/public/
+!frontend/public/**
+
+# Never send private environment files, virtualenvs, caches or credentials.
+**/.env
+**/.env.*
+**/.git
+**/.git/**
+**/__pycache__
+**/__pycache__/**
+**/*.pyc
+**/node_modules
+**/node_modules/**
+**/dist
+**/dist/**
+**/*.pem
+**/*.key

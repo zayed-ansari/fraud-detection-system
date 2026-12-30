@@ -8,18 +8,24 @@ import hashlib
 import os 
 import pymongo
 
+from portal_api import portal
 from pymongo import ReturnDocument
 from flask import Flask, request, jsonify, render_template_string
 from dotenv import load_dotenv
+from pathlib import Path
+from flask import send_from_directory
 
 load_dotenv()
 
 app = Flask(__name__)
+app.register_blueprint(portal)
 
 SECRET_KEY = os.getenv("SECRET_KEY")
 YOUR_EMAIL = os.getenv("YOUR_EMAIL")
 
-mongo_client = pymongo.MongoClient("mongodb://localhost:27017/")
+mongo_client = pymongo.MongoClient(
+    os.getenv("MONGO_URI", "mongodb://localhost:27017/")
+)
 mongo_col = mongo_client["frauddb"]["transactions"]
 
 
@@ -316,5 +322,32 @@ tr:last-child td { border-bottom: none; }
 </body>
 </html>
 """
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+
+@app.route("/")
+@app.route("/login")
+@app.route("/customer")
+@app.route("/customer/<path:page>")
+@app.route("/admin")
+@app.route("/admin/<path:page>")
+def serve_frontend(page=None):
+    return send_from_directory(FRONTEND_DIR, "index.html")
+
+
+@app.route("/assets/<path:filename>")
+def serve_assets(filename):
+    return send_from_directory(
+        FRONTEND_DIR / "assets", filename
+    )
+
+
+@app.route("/src/assets/<path:filename>")
+def serve_source_assets(filename):
+    return send_from_directory(
+        FRONTEND_DIR / "src" / "assets", filename
+    )
+
 if __name__ =="__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="127.0.0.1", port=5000, debug=False)

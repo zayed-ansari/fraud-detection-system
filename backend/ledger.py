@@ -1,8 +1,11 @@
 import time
 import pymongo
+import os 
 from pymongo.errors import DuplicateKeyError
 
-client = pymongo.MongoClient('mongodb://localhost:27017/')
+client = pymongo.MongoClient(
+    os.getenv("MONGO_URI", "mongodb://localhost:27017/")
+)
 transactions = client['frauddb']['transactions']
 
 transactions.create_index(

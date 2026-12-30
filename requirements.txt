@@ -1,5 +1,5 @@
 pyspark==3.5.8
-kafka-python==2.0.2
+kafka-python==3.0.13
 redis==5.0.1
 flask==3.0.3
 pymongo==4.7.2

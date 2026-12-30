@@ -10,6 +10,7 @@ import numpy as np
 import pymongo 
 import redis
 import sys
+import os 
 
 sys.path.append(".")
 from pyspark.sql import SparkSession
@@ -37,6 +38,10 @@ ML_THRESHOLD = config["threshold"]
 LEDGER_VERSION = 1
 REVIEW_TIMEOUT = 900
 
+VELOCITY_WINDOW = 300       # 5 minutes
+VELOCITY_THRESHOLD = 4
+CUMULATIVE_AMOUNT = 25_000
+CUMULATIVE_DRAIN = 0.50
 model_broadcast = spark.sparkContext.broadcast(model)
 
 
@@ -93,11 +98,20 @@ schema = StructType([
     StructField("timestamp", StringType()),
 ])
 
-raw = spark.readStream.format("kafka").option("kafka.bootstrap.servers", "localhost:9092") \
-    .option("subscribe", "transactions") \
-    .option("startingOffsets", "latest") \
+raw = (
+    spark.readStream
+    .format("kafka")
+    .option(
+        "kafka.bootstrap.servers",
+        os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    )
+    .option("subscribe", "transactions")
+    .option(
+        "startingOffsets",
+        os.getenv("KAFKA_STARTING_OFFSETS", "latest")
+    )
     .load()
-
+)
 parsed = raw.select(
     from_json(col("value").cast("string"), schema).alias("data")
 ).select("data.*")
@@ -114,8 +128,13 @@ scored = parsed.withColumn(
     )
 )
 
-redis_client = redis.Redis(host='localhost', port= 6379, db = 0)
-mongo_client = pymongo.MongoClient("mongodb://localhost:27017")
+redis_client = redis.Redis.from_url(
+    os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+    decode_responses=True
+)
+mongo_client = pymongo.MongoClient(
+    os.getenv("MONGO_URI", "mongodb://localhost:27017/")
+)
 mongo_col = mongo_client["frauddb"]["transactions"]
 
 # =========================
@@ -128,19 +147,83 @@ def get_risk_signals(txn: dict, score: float) -> dict:
     balance = txn["oldbalanceOrg"]
 
     hour = datetime.fromisoformat(txn["timestamp"]).hour
+    now = time.time()
 
-    # Transaction velocity
-    velocity_key = f"velocity:{name}"
+    # Rolling transaction window
+    velocity_key = f"velocity:rolling:{name}"
+
+    member = (
+        f"{txn['transaction_id']}|"
+        f"{round(amount * 100)}|"
+        f"{round(balance * 100)}"
+    )
 
     with redis_client.pipeline() as pipe:
-        pipe.incr(velocity_key)
-        pipe.expire(velocity_key, 3600, nx=True)
-        velocity, _ = pipe.execute()
 
-    # Beneficiary history (UPI only)
+        # Remove transactions outside the window
+        pipe.zremrangebyscore(
+            velocity_key,
+            "-inf",
+            now - VELOCITY_WINDOW
+        )
+
+        # Register the current transaction
+        pipe.zadd(
+            velocity_key,
+            {member: now},
+            nx=True
+        )
+
+        # Retrieve transactions in chronological order
+        pipe.zrange(velocity_key, 0, -1)
+
+        # Clean up inactive accounts
+        pipe.expire(
+            velocity_key,
+            VELOCITY_WINDOW + 60
+        )
+
+        _, _, members, _ = pipe.execute()
+
+    # Calculate rolling statistics
+    recent_transactions = []
+
+    for item in members:
+
+        if isinstance(item, bytes):
+            item = item.decode("utf-8")
+
+        txn_id, amount_paise, balance_paise = item.split("|")
+
+        recent_transactions.append({
+            "transaction_id": txn_id,
+            "amount": int(amount_paise) / 100,
+            "balance": int(balance_paise) / 100
+        })
+
+    velocity = len(recent_transactions)
+
+    rolling_amount = sum(
+        t["amount"] for t in recent_transactions
+    )
+
+    opening_balance = (
+        recent_transactions[0]["balance"]
+        if recent_transactions
+        else balance
+    )
+
+    rolling_drain_ratio = (
+        rolling_amount / opening_balance
+        if opening_balance > 0
+        else 0
+    )
+
+    # Beneficiary history
     is_new_beneficiary = False
 
     if txn["source"] == "UPI":
+
         seen = mongo_col.find_one({
             "ledger_version": LEDGER_VERSION,
             "nameOrig": name,
@@ -150,29 +233,67 @@ def get_risk_signals(txn: dict, score: float) -> dict:
 
         is_new_beneficiary = seen is None
 
-    # Behavioural signals
+    # Independent behavioural signals
     drain_ratio = amount / balance if balance > 0 else 0
 
     is_odd_hour = 1 <= hour <= 5
-    rapid_activity = velocity >= 4
+
+    rapid_activity = velocity >= VELOCITY_THRESHOLD
+
+    high_cumulative_amount = (
+        rolling_amount >= CUMULATIVE_AMOUNT
+    )
+
+    high_cumulative_drain = (
+        rolling_drain_ratio >= CUMULATIVE_DRAIN
+    )
+
     near_full_drain = drain_ratio >= 0.8
 
-    # Independent ML decision
+    # ML decision
     ml_flag = score >= ML_THRESHOLD
 
-    # Behavioural decision
-    behavioural_flag = near_full_drain and (
+    # Repeated suspicious transaction activity
+    burst_flag = rapid_activity and (
+        high_cumulative_amount
+        or high_cumulative_drain
+    )
+
+    severe_drain_flag = (
+        velocity >= 2
+        and rolling_drain_ratio >= 0.80
+        )
+    # Suspicious individual account-draining transaction
+    drain_flag = near_full_drain and (
         rapid_activity
         or is_new_beneficiary
         or is_odd_hour
     )
+
+    behavioural_flag = (
+    burst_flag
+    or drain_flag
+    or severe_drain_flag
+)
 
     reasons = []
 
     if ml_flag:
         reasons.append("High ML fraud score")
 
-    if behavioural_flag:
+    if severe_drain_flag:
+        reasons.append("Rapid cumulative account depletion")
+        
+    if burst_flag:
+        reasons.append("Suspicious transaction burst")
+
+        if high_cumulative_amount:
+            reasons.append("High cumulative transaction amount")
+
+        if high_cumulative_drain:
+            reasons.append("High cumulative account drain")
+
+    if drain_flag:
         reasons.append("Suspicious account-draining activity")
 
     return {
@@ -180,6 +301,8 @@ def get_risk_signals(txn: dict, score: float) -> dict:
         "ml_flag": ml_flag,
         "behavioural_flag": behavioural_flag,
         "velocity": velocity,
+        "rolling_amount": rolling_amount,
+        "rolling_drain_ratio": rolling_drain_ratio,
         "drain_ratio": drain_ratio,
         "is_new_beneficiary": is_new_beneficiary,
         "is_odd_hour": is_odd_hour,
@@ -231,7 +354,9 @@ def process_batch(batch_df, batch_id):
             f"ML: {ml_score:.4f} | "
             f"Velocity: {signals['velocity']} | "
             f"Drain: {signals['drain_ratio']:.2%} | "
-            f"Review: {signals['requires_review']}"
+            f"Review: {signals['requires_review']} |"
+            f"Rolling Amount: ₹{signals['rolling_amount']:.2f} | "
+            f"Rolling Drain: {signals['rolling_drain_ratio']:.2%} | "
         )
 
         updates = {
@@ -275,7 +400,10 @@ def process_batch(batch_df, batch_id):
 query = (
     scored.writeStream
     .foreachBatch(process_batch)
-    .option("checkpointLocation", "/tmp/fraud_ledger_checkpoint")
+    .option(
+    "checkpointLocation",
+    os.getenv("CHECKPOINT_LOCATION", "/tmp/fraud_ledger_checkpoint")
+)
     .start()
 )
 

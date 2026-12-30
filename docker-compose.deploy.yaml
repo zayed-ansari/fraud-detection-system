@@ -1,0 +1,139 @@
+name: userbank-deploy
+
+x-runtime-env: &runtime-env
+  MONGO_URI: mongodb://mongo:27017/
+  REDIS_URL: redis://redis:6379/0
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  CHECKPOINT_LOCATION: /app/checkpoints/fraud_ledger
+  KAFKA_STARTING_OFFSETS: earliest
+  TZ: ${USERBANK_TZ:-Asia/Kolkata}
+
+x-app-deps: &app-deps
+  mongo:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  kafka-init:
+    condition: service_completed_successfully
+
+x-app: &app
+  image: userbank-deploy:local
+  pull_policy: never
+  init: true
+  restart: unless-stopped
+  env_file:
+    - .env.deploy
+  environment: *runtime-env
+  depends_on: *app-deps
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: "2181"
+      ZOOKEEPER_TICK_TIME: "2000"
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    restart: unless-stopped
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: "1"
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 20
+      start_period: 30s
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic transactions --partitions 1 --replication-factor 1
+
+  mongo:
+    image: mongo:6
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.runCommand({ping:1}).ok ? 0 : 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  web:
+    <<: *app
+    build:
+      context: .
+      dockerfile: Dockerfile.deploy
+    ports:
+      - "127.0.0.1:5001:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/login', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  pipeline:
+    <<: *app
+    command: ["python", "pipeline/fraud_detection.py"]
+    environment:
+      <<: *runtime-env
+      PYSPARK_SUBMIT_ARGS: "--master local[2] --driver-memory 2g --conf spark.ui.enabled=false pyspark-shell"
+    volumes:
+      - spark_checkpoint:/app/checkpoints
+      - spark_ivy:/home/userbank/.ivy2
+
+  agent:
+    <<: *app
+    command: ["python", "backend/agent.py"]
+    env_file: []
+    environment:
+      MONGO_URI: mongodb://mongo:27017/
+      TZ: ${USERBANK_TZ:-Asia/Kolkata}
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+volumes:
+  zookeeper_data:
+  zookeeper_log:
+  kafka_data:
+  mongo_data:
+  redis_data:
+  spark_checkpoint:
+  spark_ivy:

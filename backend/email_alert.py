@@ -1,17 +1,60 @@
-import smtplib
 import hmac
 import hashlib
-import json 
 import os 
-from dotenv import load_dotenv
+import requests
+import pymongo
+from pymongo import MongoClient
 from html import escape
+
+from dotenv import load_dotenv
 load_dotenv()
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 
 SECRET_KEY=os.getenv('SECRET_KEY')
 YOUR_EMAIL = os.getenv("YOUR_EMAIL")
 APP_URL = os.getenv("APP_URL", "http://localhost:5000")
+
+mongo_client = pymongo.MongoClient(
+    os.getenv("MONGO_URI", "mongodb://localhost:27017/")
+)
+portal_users = mongo_client['frauddb']['portal_users']
+
+
+def get_notification_email(account_id: str) -> str:
+    user = portal_users.find_one({
+        "account_id": account_id,
+        "role": "customer"
+    })
+
+    if not user or not user.get("notification_email"):
+        raise ValueError(
+            f"No notification email configured for {account_id}"
+        )
+
+    return user["notification_email"]
+
+
+def send_html_email(recipient: str, subject: str, html: str):
+    response = requests.post(
+        "https://api.brevo.com/v3/smtp/email",
+        headers={
+            "api-key": os.environ["BREVO_API_KEY"],
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        },
+        json={
+            "sender": {
+                "name": "UserBank",
+                "email": YOUR_EMAIL
+            },
+            "to": [{"email": recipient}],
+            "subject": subject,
+            "htmlContent": html
+        },
+        timeout=15
+    )
+
+    response.raise_for_status()
+    print(f"📥 Email accepted by Brevo for {recipient}")
 
 # Generating signed action token
 def generate_token(txn_id: str, action: str) -> str:
@@ -26,6 +69,7 @@ def generate_token(txn_id: str, action: str) -> str:
 def send_fraud_alert(txn:dict):
     txn_id = txn["transaction_id"]
     account_id = txn["nameOrig"]
+    recipient = get_notification_email(account_id)
     score = txn["fraud_score"]
     amount = txn["amount"]
     source = txn["source"]
@@ -60,13 +104,9 @@ def send_fraud_alert(txn:dict):
     <p style="color:#888;font-size:12px">This alert expires in 15 minutes. No response = agent handles it.</p>
     """
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Fraud Detected — ₹{amount:,.2f} {source} transaction"
-    msg["From"]    = YOUR_EMAIL
-    msg["To"]      = YOUR_EMAIL
-    msg.attach(MIMEText(html, "html"))
+    send_html_email(
+        recipient=recipient,
+        subject=f"Fraud Detected — ₹{amount:,.2f} {source} transaction",
+        html=html
+        )
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(YOUR_EMAIL, os.getenv('APP_PASSWORD'))
-        server.sendmail(YOUR_EMAIL, YOUR_EMAIL, msg.as_string())
-        print(f"📧 Alert sent to {YOUR_EMAIL}")
