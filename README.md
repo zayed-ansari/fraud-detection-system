@@ -8,7 +8,7 @@ Rather than relying solely on machine learning predictions, it combines model in
 
 The entire application is containerized using Docker Compose and deployed on AWS EC2.
 
-## Live Demo
+## Live 
 
 - **Website:** https://userbank-retr0.duckdns.org
 - Create an account using your email address.
