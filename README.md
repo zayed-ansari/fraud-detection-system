@@ -8,7 +8,9 @@ Rather than relying solely on machine learning predictions, it combines model in
 
 The entire application is containerized using Docker Compose and deployed on AWS EC2.
 
-## Live 
+## Live Demonstration
+
+![UserBank Demo](source/userbank_demo.gif)
 
 - **Website:** https://userbank-retr0.duckdns.org
 - Create an account using your email address.
@@ -55,7 +57,7 @@ The entire application is containerized using Docker Compose and deployed on AWS
                   ▼                   ▼
                Approved          Pending Review
                   │                   │
-                  │              Brevo Email Alert
+                  │              Email Alert
                   │                   │
                   │          ┌────────┴────────┐
                   │          ▼                 ▼
@@ -90,7 +92,7 @@ The entire application is containerized using Docker Compose and deployed on AWS
 | Machine learning | XGBoost |
 | Risk tracking and OTP management | Redis |
 | Database and transaction ledger | MongoDB |
-| Email notifications | Brevo API |
+| Email notifications | Gmail SMTP / Brevo API |
 | Signed transaction verification | HMAC-SHA256 |
 | Containerization | Docker, Docker Compose |
 | Cloud infrastructure | AWS EC2 |
@@ -134,7 +136,7 @@ The entire application is containerized using Docker Compose and deployed on AWS
 
 ### Transaction Verification
 
-- Fraud alerts delivered to the customer's verified email through Brevo.
+- Fraud alerts delivered to the customer's verified email through the configured email provider.
 - HMAC-SHA256 signed approval and rejection links.
 - Confirmation before applying an email-based decision.
 - Email OTP verification for decisions made through the banking portal.
@@ -269,7 +271,7 @@ fraud-detection-system/
 │   ├── portal_api.py            # Authentication, registration and banking APIs
 │   ├── ledger.py                # Transaction lifecycle and balance calculations
 │   ├── otp.py                   # OTP generation and verification
-│   ├── email_alert.py           # Brevo notifications and signed action links
+│   ├── email_alert.py           # Email notifications and signed action links
 │   └── agent.py                 # Transaction timeout agent
 │
 ├── pipeline/
@@ -316,7 +318,7 @@ fraud-detection-system/
 - Docker
 - Docker Compose
 - Git
-- Brevo account and API key
+- Gmail account with app password or Brevo API key
 - Trained model and matching model configuration
 - Sufficient memory to run Kafka, Spark, MongoDB, Redis, and the web application
 
@@ -342,16 +344,33 @@ python -c "import secrets; print(secrets.token_hex(32))"
 Update `.env.deploy` with your configuration:
 
 ```env
-BREVO_API_KEY=your_brevo_api_key
-YOUR_EMAIL=your_verified_sender_email
+EMAIL_PROVIDER=gmail
+YOUR_EMAIL=your_email@gmail.com
+APP_PASSWORD=your_google_app_password
 SECRET_KEY=your_generated_secret_key
 APP_URL=http://localhost:5001
 USERBANK_TZ=Asia/Kolkata
 ENABLE_REGISTRATION=1
 ```
+### Email Provider Configuration
 
-`YOUR_EMAIL` must be a verified Brevo sender address. Fraud alerts and OTPs are delivered to each customer's registered email address.
+The application supports two configurable email providers:
 
+- Gmail SMTP (currently used in the live deployment).
+- Brevo API (alternative provider).
+
+The email provider can be selected using the `EMAIL_PROVIDER`
+environment variable. 
+
+Brevo requires `BREVO_API_KEY`, while Gmail requires `APP_PASSWORD`.
+
+`YOUR_EMAIL` must correspond to the authenticated Gmail account or a verified Brevo sender address, depending on the selected provider.
+
+Both providers share the same email delivery rate limits.
+- 100 outgoing emails per day.
+- 12 emails per recipient per hour.
+
+Fraud alerts and OTPs are delivered to each customer's registered email address.
 Never commit environment files containing credentials or secret keys.
 
 ### 3. Build the Docker image
