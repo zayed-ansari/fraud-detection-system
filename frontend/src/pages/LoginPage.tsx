@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { useBank } from '@/src/context/BankContext';
 
 export function LoginPage() {
@@ -28,12 +28,24 @@ export function LoginPage() {
       </div>
       <form onSubmit={submit} className="bg-white border border-light-outline-variant rounded-lg p-6 flex flex-col gap-4">
         <h2 className="font-headline text-headline-md">Sign in to your account</h2>
-        <label className="flex flex-col gap-1 text-label-sm">Account login<input className="portal-input" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} required /></label>
+        <label className="flex flex-col gap-1 text-label-sm">Email address or existing account ID<input className="portal-input" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} required /></label>
         <label className="flex flex-col gap-1 text-label-sm">Password<input className="portal-input" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>
         {error && <p role="alert" className="text-light-error text-body-sm">{error}</p>}
         <button disabled={busy} className="portal-button">{busy ? 'Signing in…' : 'Sign In'}</button>
       </form>
-      <p className="text-center text-body-sm text-light-on-surface-variant">Use the account credentials configured by the project operator. No real money is transferred.</p>
+      <p className="text-center text-body-sm">
+  Don't have an account?{' '}
+  <Link
+    to="/register"
+    className="font-semibold text-light-primary underline"
+  >
+    Create a demo account
+  </Link>
+</p>
+
+<p className="text-center text-body-sm text-light-on-surface-variant">
+  UserBank is a banking simulation. No real money is transferred.
+</p>
     </div>
   </div>;
 }

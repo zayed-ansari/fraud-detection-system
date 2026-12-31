@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { BankProvider, useBank } from '@/src/context/BankContext';
 import { LoginPage } from '@/src/pages/LoginPage';
+import { RegisterPage } from '@/src/pages/RegisterPage';
 import { AccountOverviewPage } from '@/src/pages/customer/AccountOverviewPage';
 import { UpiTransferPage } from '@/src/pages/customer/UpiTransferPage';
 import { AtmSimulatorPage } from '@/src/pages/customer/AtmSimulatorPage';
@@ -29,7 +30,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Navigate to="/login" replace />} />
           <Route path="/login" element={<LoginPage />} />
-
+          <Route path="/register" element={<RegisterPage />} />
           {/* Customer Portal Routes */}
           <Route path="/customer" element={<Navigate to="/customer/overview" replace />} />
           <Route path="/customer/overview" element={<Guard role="customer"><AccountOverviewPage /></Guard>} />

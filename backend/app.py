@@ -121,39 +121,9 @@ def decide():
 # =========================
 
 @app.route("/dashboard")
-def dashboard():
-    
-    return render_template_string(DASHBOARD_PAGE)
-
 @app.route("/api/transactions")
-def get_transactions():
-    base_filter = {"ledger_version": 1}
-
-    txns = list(
-        mongo_col.find(base_filter, {"_id": 0})
-        .sort("_id", -1)
-        .limit(50)
-    )
-
-    return jsonify({
-        "transactions": txns,
-        "stats": {
-            "total": mongo_col.count_documents(base_filter),
-            "flagged": mongo_col.count_documents({
-                **base_filter,
-                "status": "pending_review"
-            }),
-            "approved": mongo_col.count_documents({
-                **base_filter,
-                "status": "approved"
-            }),
-            "rejected": mongo_col.count_documents({
-                **base_filter,
-                "status": "rejected"
-            })
-        }
-    })
-
+def legacy_dashboard_disabled():
+    return jsonify({"error": "Not found"}), 404
 
 # =========================
 # HTML TEMPLATES
@@ -328,6 +298,7 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 @app.route("/")
 @app.route("/login")
+@app.route("/register")
 @app.route("/customer")
 @app.route("/customer/<path:page>")
 @app.route("/admin")

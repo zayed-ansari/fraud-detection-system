@@ -4,6 +4,8 @@ import hashlib
 import json
 import math
 import os
+import re
+from pymongo.errors import DuplicateKeyError
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -49,6 +51,53 @@ STATUSES = {"pending": "Awaiting Screening", "pending_review": "Under Review",
             "approved": "Approved", "rejected": "Rejected"}
 LIMIT = 500
 
+def get_account_details(account_id):
+    # Preserve existing demo accounts
+    if account_id in ACCOUNTS:
+        return ACCOUNTS[account_id]
+
+    # Look up newly registered customers
+    user = users.find_one({
+        "account_id": account_id,
+        "role": "customer"
+    })
+
+    if not user:
+        return None
+
+    return (
+        user["initial_balance_paise"] / 100,
+        user["upi_vpa"],
+        user["name"]
+    )
+
+
+def get_initial_balance(account_id):
+    account = get_account_details(account_id)
+
+    if account is None:
+        raise ValueError("Account not found.")
+
+    return account[0]
+
+
+def get_upi_id(account_id):
+    account = get_account_details(account_id)
+    return account[1] if account else ""
+
+
+def resolve_vpa(vpa):
+    vpa = vpa.strip().lower()
+
+    if vpa in VPA:
+        return VPA[vpa]
+
+    user = users.find_one({
+        "upi_vpa": vpa,
+        "role": "customer"
+    })
+
+    return user["account_id"] if user else None
 
 def failure(message, status=400):
     return jsonify(error=message), status
@@ -61,7 +110,45 @@ def body():
 
 def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
+INITIAL_BALANCE_PAISE = 10_000_000
 
+
+def registration_enabled():
+    return os.getenv("ENABLE_REGISTRATION", "0") == "1"
+
+
+def normalize_email(value):
+    if not isinstance(value, str):
+        return None
+
+    email = value.strip().lower()
+
+    if len(email) > 150:
+        return None
+
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return None
+
+    return email
+
+
+def registration_limit(key, maximum, seconds):
+    window = int(time.time()) // seconds
+
+    record = attempts.find_one_and_update(
+        {"_id": token_hash(f"registration:{key}:{window}")},
+        {
+            "$inc": {"count": 1},
+            "$setOnInsert": {
+                "expires_at": datetime.now(timezone.utc)
+                + timedelta(seconds=seconds * 2)
+            }
+        },
+        upsert=True,
+        return_document=ReturnDocument.AFTER
+    )
+
+    return record["count"] <= maximum
 
 def profile(user):
     account = user.get("account_id", "")
@@ -69,7 +156,7 @@ def profile(user):
             "initials": "".join(x[0].upper() for x in user["name"].split()[:2]),
             "email": user["login"], "role": user["role"],
             "accountLabel": account or "Risk analyst", "accountNumberMasked": account,
-            "upiVpa": ACCOUNTS.get(account, (0, "", ""))[1], "title": "Risk analyst" if user["role"] == "admin" else "Customer"}
+           "upiVpa": get_upi_id(account), "title": "Risk analyst" if user["role"] == "admin" else "Customer"}
 
 
 def authenticated(role=None):
@@ -91,6 +178,160 @@ def authenticated(role=None):
         return wrapped
     return decorate
 
+@portal.post("/auth/register/otp")
+def registration_otp():
+    if not registration_enabled():
+        return failure("Registration is disabled.", 403)
+
+    email = normalize_email(body().get("email"))
+
+    if not email:
+        return failure("Invalid email address.")
+
+    if not registration_limit(
+        f"request-ip:{request.remote_addr}", 10, 3600
+    ):
+        return failure("Too many requests.", 429)
+
+    if not registration_limit(
+        f"request-email:{email}", 3, 3600
+    ):
+        return failure("OTP request limit exceeded.", 429)
+
+    message = "If registration is available, a verification code will be sent."
+
+    if users.find_one({"login": email}):
+        return jsonify(message=message)
+
+    try:
+        code, ttl = issue_otp(
+            "registration",
+            token_hash(email),
+            "Register",
+            300
+        )
+
+        if not registration_limit("global-email", 30, 86400):
+            return failure("Daily registration email limit reached.", 429)
+
+        send_html_email(
+            recipient=email,
+            subject="UserBank — Account Verification",
+            html=f"""
+                <h2>Welcome to UserBank</h2>
+                <p>Your registration verification code is:</p>
+                <h1>{code}</h1>
+                <p>This code expires in 5 minutes.</p>
+                <p>UserBank is a banking simulation.
+                No real money is involved.</p>
+            """
+        )
+
+    except OTPError as e:
+        return failure(str(e), 429)
+
+    except Exception:
+        current_app.logger.exception("Registration OTP failed")
+        return failure("Unable to send verification code.", 503)
+
+    return jsonify(message=message, expires_in=ttl)
+
+@portal.post("/auth/register")
+def register():
+    if not registration_enabled():
+        return failure("Registration is disabled.", 403)
+
+    data = body()
+
+    email = normalize_email(data.get("email"))
+    name = data.get("name")
+    password = data.get("password")
+    pin = data.get("pin")
+    code = data.get("otp")
+
+    if not email:
+        return failure("Invalid email address.")
+
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+        return failure("Invalid name.")
+
+    if not isinstance(password, str) or not 10 <= len(password) <= 256:
+        return failure("Password must contain at least 10 characters.")
+
+    if (
+        not isinstance(pin, str)
+        or len(pin) != 4
+        or not pin.isascii()
+        or not pin.isdigit()
+    ):
+        return failure("PIN must contain four digits.")
+
+    if (
+        not isinstance(code, str)
+        or len(code) != 6
+        or not code.isascii()
+        or not code.isdigit()
+    ):
+        return failure("Invalid verification code.")
+
+    if not registration_limit(
+        f"verify-ip:{request.remote_addr}", 20, 3600
+    ):
+        return failure("Too many verification attempts.", 429)
+
+    if not registration_limit(
+        f"verify-email:{email}", 10, 3600
+    ):
+        return failure("Too many verification attempts.", 429)
+
+    try:
+        users.create_index("login", unique=True)
+        users.create_index("account_id", unique=True, sparse=True)
+        users.create_index("upi_vpa", unique=True, sparse=True)
+
+        verified = verify_otp(
+            "registration",
+            token_hash(email),
+            "Register",
+            code
+        )
+
+        if not verified:
+            return failure("Incorrect or expired OTP.", 403)
+
+        account_id = f"C{secrets.randbelow(10**12):012d}"
+        upi_vpa = f"user{account_id[1:]}@userbank"
+
+        user = {
+            "login": email,
+            "name": name.strip(),
+            "role": "customer",
+            "account_id": account_id,
+            "upi_vpa": upi_vpa,
+            "password_hash": generate_password_hash(password),
+            "pin_hash": generate_password_hash(pin),
+            "notification_email": email,
+            "email_verified": True,
+            "initial_balance_paise": INITIAL_BALANCE_PAISE,
+            "created_at": datetime.now(timezone.utc)
+        }
+
+        users.insert_one(user)
+
+    except DuplicateKeyError:
+        return failure(
+            "Account already exists or identifier unavailable.",
+            409
+        )
+
+    except Exception:
+        current_app.logger.exception("Registration failed")
+        return failure("Unable to create account.", 503)
+
+    return jsonify(
+        message="Account created successfully.",
+        upiVpa=upi_vpa
+    ), 201
 
 @portal.post("/auth/login")
 def login():
@@ -99,6 +340,15 @@ def login():
     if not isinstance(login_id, str) or not isinstance(password, str) or len(login_id) > 150 or len(password) > 256:
         return failure("Invalid credentials.", 401)
     login_id = login_id.strip().lower()
+    if not registration_limit(
+        f"login-account:{login_id}", 15, 300
+    ):
+        return failure("Too many login attempts.", 429)
+
+    if not registration_limit(
+        f"login-ip:{request.remote_addr}", 60, 300
+    ):
+        return failure("Too many login attempts.", 429)
     # Rate limit per IP + login in fixed 5-minute windows, including unknown accounts.
     window = int(time.time()) // 300
     key = token_hash(f"{request.remote_addr}:{login_id}:{window}")
@@ -166,7 +416,7 @@ def view(record, account=None):
     deadline = record.get("deadline")
     return {
         "id": record["transaction_id"], "utr": record["transaction_id"],
-        "counterparty": label(other), "identifier": ACCOUNTS.get(other, (0, "", ""))[1] or other,
+        "counterparty": label(other), "identifier": get_upi_id(other) or other,
         "channel": "UPI Transfer" if record["source"] == "UPI" else "ATM Cash",
         "channelCategory": record["source"], "sourceAccount": sender,
         "timestamp": date_text(record.get("timestamp")), "amount": record["amount"],
@@ -189,7 +439,7 @@ def state():
     balance, held = None, 0
     if g.portal_user["role"] == "customer":
         query["$or"] = [{"nameOrig": account}, {"nameDest": account, "status": "approved"}]
-        balance = get_balance(account, ACCOUNTS[account][0])
+        balance = get_balance(account, get_initial_balance(account))
         held = sum(t.get("amount_paise", 0) for t in transactions.find({
             "ledger_version": 1, "nameOrig": account, "status": {"$in": ["pending", "pending_review"]}},
             {"amount_paise": 1})) / 100
@@ -209,12 +459,21 @@ def parse_amount(value):
 
 def submit(data, source, destination):
     sender = g.portal_user["account_id"]
+    if not registration_limit(
+    f"transactions-account:{sender}", 20, 3600
+):
+        return failure("Hourly transaction limit reached.", 429)
+
+    if not registration_limit(
+        "transactions-global", 120, 3600
+    ):
+        return failure("System transaction limit reached.", 429)
     try:
         amount = parse_amount(data.get("amount"))
-        old = get_balance(sender, ACCOUNTS[sender][0])
+        old = get_balance(sender, get_initial_balance(sender))
         if amount > old:
             return failure("Insufficient balance.")
-        dest_balance = get_balance(destination, ACCOUNTS[destination][0]) if source == "UPI" else 0.0
+        dest_balance = get_balance(destination, get_initial_balance(destination)) if source == "UPI" else 0.0
         now = datetime.now()
         event = {"transaction_id": str(uuid4()), "source": source,
                  "type": "TRANSFER" if source == "UPI" else "CASH_OUT", "step": now.hour,
@@ -224,7 +483,7 @@ def submit(data, source, destination):
                  "newbalanceDest": round(dest_balance + amount, 2) if source == "UPI" else 0.0,
                  "is_merchant_dest": 0, "timestamp": now.isoformat(),
                  "note": str(data.get("note") or "")[:200]}
-        start_transaction(event, ACCOUNTS[sender][0])
+        start_transaction(event, get_initial_balance(sender))
     except ValueError as exc:
         return failure(str(exc), 409)
     except Exception:
@@ -255,7 +514,7 @@ def submit(data, source, destination):
 @portal.get("/upi/verify")
 @authenticated("customer")
 def verify_upi():
-    destination = VPA.get(request.args.get("vpa", "").strip().lower())
+    destination = resolve_vpa(request.args.get("vpa", ""))
     if not destination or destination == g.portal_user["account_id"]:
         return failure("Recipient not found or is your own account.", 404)
     return jsonify(name=label(destination))
@@ -266,7 +525,7 @@ def verify_upi():
 def upi():
     data = body()
     vpa = data.get("vpa")
-    destination = VPA.get(vpa.strip().lower()) if isinstance(vpa, str) else None
+    destination = resolve_vpa(vpa) if isinstance(vpa, str) else None
     if not destination or destination == g.portal_user["account_id"]:
         return failure("Choose another registered UPI account.")
     return submit(data, "UPI", destination)

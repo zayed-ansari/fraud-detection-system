@@ -3,6 +3,8 @@ import hashlib
 import os 
 import requests
 import pymongo
+import redis
+import time
 from pymongo import MongoClient
 from html import escape
 
@@ -32,8 +34,48 @@ def get_notification_email(account_id: str) -> str:
 
     return user["notification_email"]
 
+def enforce_email_quota(recipient):
+    day = int(time.time()) // 86400
+    hour = int(time.time()) // 3600
 
+    recipient_hash = hashlib.sha256(
+        recipient.strip().lower().encode()
+    ).hexdigest()
+
+    script = """
+    local total = tonumber(redis.call('GET', KEYS[1]) or '0')
+    local recipient = tonumber(redis.call('GET', KEYS[2]) or '0')
+
+    if total >= 100 or recipient >= 12 then
+        return 0
+    end
+
+    redis.call('INCR', KEYS[1])
+    redis.call('EXPIRE', KEYS[1], 172800)
+
+    redis.call('INCR', KEYS[2])
+    redis.call('EXPIRE', KEYS[2], 7200)
+
+    return 1
+    """
+
+    with redis.Redis.from_url(
+        os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        socket_timeout=3
+    ) as client:
+        allowed = client.eval(
+            script,
+            2,
+            f"userbank:email:global:{day}",
+            f"userbank:email:recipient:{recipient_hash}:{hour}"
+        )
+
+    if not allowed:
+        raise RuntimeError("Email delivery quota reached.")
+
+    
 def send_html_email(recipient: str, subject: str, html: str):
+    enforce_email_quota(recipient)
     response = requests.post(
         "https://api.brevo.com/v3/smtp/email",
         headers={

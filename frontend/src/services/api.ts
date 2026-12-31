@@ -16,6 +16,23 @@ async function call<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 const post = <T,>(path: string, payload: unknown) => call<T>(path, { method: 'POST', body: JSON.stringify(payload) });
 export const api = {
+    requestRegistrationOtp: (email: string) =>
+    post<{ message: string; expires_in?: number }>(
+      '/auth/register/otp',
+      { email }
+    ),
+
+  register: (
+    name: string,
+    email: string,
+    password: string,
+    pin: string,
+    otp: string
+  ) =>
+    post<{ message: string; upiVpa: string }>(
+      '/auth/register',
+      { name, email, password, pin, otp }
+    ),
   login: (email: string, password: string) => post<{user: UserProfile; token: string}>('/auth/login', {email, password}),
   me: () => call<{user: UserProfile}>('/auth/me'),
   logout: () => post('/auth/logout', {}),
