@@ -6,6 +6,10 @@ import pymongo
 import redis
 import time
 from pymongo import MongoClient
+import smtplib
+import ssl
+
+from email.message import EmailMessage
 from html import escape
 
 from dotenv import load_dotenv
@@ -74,7 +78,7 @@ def enforce_email_quota(recipient):
         raise RuntimeError("Email delivery quota reached.")
 
     
-def send_html_email(recipient: str, subject: str, html: str):
+def send_brevo_email(recipient: str, subject: str, html: str):
     enforce_email_quota(recipient)
     response = requests.post(
         "https://api.brevo.com/v3/smtp/email",
@@ -97,6 +101,41 @@ def send_html_email(recipient: str, subject: str, html: str):
 
     response.raise_for_status()
     print(f"📥 Email accepted by Brevo for {recipient}")
+
+
+def send_html_email(recipient: str, subject: str, html: str):
+    provider = os.getenv("EMAIL_PROVIDER", "brevo").lower()
+
+    if provider == "brevo":
+        return send_brevo_email(recipient, subject, html)
+
+    if provider != "gmail":
+        raise ValueError("Unsupported email provider")
+
+    msg = EmailMessage()
+
+    msg["Subject"] = subject
+    msg["From"] = f"UserBank <{YOUR_EMAIL}>"
+    msg["To"] = recipient
+
+    msg.set_content("Please view this email in HTML format.")
+    msg.add_alternative(html, subtype="html")
+
+    with smtplib.SMTP_SSL(
+        "smtp.gmail.com",
+        465,
+        timeout=15,
+        context=ssl.create_default_context()
+    ) as server:
+
+        server.login(
+            YOUR_EMAIL,
+            os.environ["APP_PASSWORD"]
+        )
+
+        server.send_message(msg)
+
+    print("Email sent successfully via Gmail")
 
 # Generating signed action token
 def generate_token(txn_id: str, action: str) -> str:
