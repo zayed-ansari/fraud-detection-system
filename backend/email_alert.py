@@ -79,7 +79,6 @@ def enforce_email_quota(recipient):
 
     
 def send_brevo_email(recipient: str, subject: str, html: str):
-    enforce_email_quota(recipient)
     response = requests.post(
         "https://api.brevo.com/v3/smtp/email",
         headers={
@@ -104,6 +103,8 @@ def send_brevo_email(recipient: str, subject: str, html: str):
 
 
 def send_html_email(recipient: str, subject: str, html: str):
+    enforce_email_quota(recipient)
+
     provider = os.getenv("EMAIL_PROVIDER", "brevo").lower()
 
     if provider == "brevo":
