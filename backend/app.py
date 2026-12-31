@@ -8,6 +8,7 @@ import hashlib
 import os 
 import pymongo
 
+from werkzeug.middleware.proxy_fix import ProxyFix
 from portal_api import portal
 from pymongo import ReturnDocument
 from flask import Flask, request, jsonify, render_template_string
@@ -18,6 +19,12 @@ from flask import send_from_directory
 load_dotenv()
 
 app = Flask(__name__)
+if os.getenv("TRUST_CADDY_PROXY") == "1":
+    app.wsgi_app = ProxyFix(
+        app.wsgi_app,
+        x_for=1,
+        x_proto=1
+    )
 app.register_blueprint(portal)
 
 SECRET_KEY = os.getenv("SECRET_KEY")
